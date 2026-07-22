@@ -1039,7 +1039,7 @@ def main() -> None:
     parser.add_argument("--n-samples", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=0)
 
-    parser.add_argument("--epochs", type=int, default=10000)
+    parser.add_argument("--epochs", type=int, default=2000)
     parser.add_argument("--checkpoint-every", type=int, default=500)
 
     parser.add_argument("--latent-dim", type=int, default=8)
