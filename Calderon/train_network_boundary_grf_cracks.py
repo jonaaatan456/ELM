@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import argparse
+import time
 
 import jax
 import jax.numpy as jnp
@@ -145,7 +146,7 @@ def main() -> None:
     )
     parser.add_argument("--encode-batch-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=125)
-    parser.add_argument("--epochs", type=int, default=5000)
+    parser.add_argument("--epochs", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument(
@@ -187,6 +188,14 @@ def main() -> None:
     )
     parser.add_argument("--full-eval-every", type=int, default=1000)
     parser.add_argument("--checkpoint-every", type=int, default=1000)
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help=(
+            "Do not write network checkpoints or train/val loss .mat files "
+            "(useful for timing runs without overwriting existing outputs)."
+        ),
+    )
     args = parser.parse_args()
 
     use_double_precision = bool(args.use_double_precision)
@@ -194,6 +203,9 @@ def main() -> None:
     dtype = jnp.float64 if use_double_precision else jnp.float32
     dtype_np = np.float64 if use_double_precision else np.float32
     print(f"Double precision: {'ON (float64)' if use_double_precision else 'OFF (float32)'}")
+    no_save = bool(args.no_save)
+    if no_save:
+        print("Saving disabled (--no-save): no network or loss files will be written.")
 
     dataset_path = Path(args.dataset_path)
     if not dataset_path.is_file():
@@ -370,6 +382,9 @@ def main() -> None:
     print(f"Loss curves logged every {loss_mat_every} epochs; .mat saved at end only.")
 
     lr_prev_log = -1.0
+    # Training wall time: epoch loop only (excludes load/init and all checkpoint saves).
+    train_elapsed_s = 0.0
+    t_train0 = time.perf_counter()
     try:
         for ep in range(1, epochs + 1):
             lr_ep = dtype(learning_rate_decay(ep, lr_base, lr_decay_every, lr_decay_rate))
@@ -430,7 +445,9 @@ def main() -> None:
                         f"train_mse={full_train_loss:.6e} | val_mse={full_val_loss:.6e}{lr_note}"
                     )
 
-            if ep % checkpoint_every == 0:
+            if (not no_save) and (ep % checkpoint_every == 0):
+                # Pause training clock around disk I/O.
+                train_elapsed_s += time.perf_counter() - t_train0
                 ckpt_path = out_path.with_name(f"{out_path.stem}_ep{ep}.npz")
                 save_checkpoint(
                     ckpt_path,
@@ -463,8 +480,19 @@ def main() -> None:
                     lr_init=lr_base,
                 )
                 print(f"Saved checkpoint {ckpt_path.resolve()}")
+                t_train0 = time.perf_counter()
     except KeyboardInterrupt:
         print("Training interrupted by user.")
+    finally:
+        train_elapsed_s += time.perf_counter() - t_train0
+        print(
+            f"Total training time (epochs only, excl. load/init/save): "
+            f"{train_elapsed_s:.3f} s ({train_elapsed_s / 60.0:.3f} min)"
+        )
+
+    if no_save:
+        print("Skipped final network/loss save (--no-save).")
+        return
 
     lr_final = float(learning_rate_decay(epochs, lr_base, lr_decay_every, lr_decay_rate))
     save_checkpoint(

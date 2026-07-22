@@ -8,8 +8,8 @@ import jax.numpy as jnp
 import numpy as np
 import equinox as eqx
 
-from autoencoder.autoencoder_shared import DiskAEModel
-from autoencoder.train_autoencoder import (
+from autoencoder_shared import DiskAEModel
+from train_autoencoder import (
     init_conv_vae,
     vae_forward_conv,
     binary_cross_entropy,
@@ -1034,21 +1034,24 @@ def plot_dataset_preview(x_data_np: np.ndarray, p: int, n_show: int = 10) -> Non
 
 
 def main() -> None:
-    print("JAX backend:", jax.default_backend())
-    print("JAX devices:", jax.devices())
     parser = argparse.ArgumentParser(description="Train conv VAE on GRF+crack conductivity images.")
     parser.add_argument("--p", type=int, default=64)
     parser.add_argument("--n-samples", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=0)
 
     parser.add_argument("--epochs", type=int, default=10000)
-    parser.add_argument("--checkpoint-every", type=int, default=1000)
+    parser.add_argument("--checkpoint-every", type=int, default=500)
 
     parser.add_argument("--latent-dim", type=int, default=8)
     parser.add_argument("--conv-vae-size", type=str, choices=["base", "large", "xlarge"], default="base", help="Model size preset for conv VAE channel widths.",)
     parser.add_argument("--conv-vae-depth", type=int, choices=[4, 5], default=4, help="Number of down/up-sampling levels in conv VAE.",)
 
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=128,
+        help="Minibatch size (try 256 if memory allows; lower if OOM).",
+    )
     parser.add_argument("--lr", type=float, default=5e-1)
     #parser.add_argument("--lr", type=float, default=5e-1)
 
@@ -1057,7 +1060,7 @@ def main() -> None:
 
     parser.add_argument("--beta-kl", type=float, default=2e-3)
     parser.add_argument("--beta-kl-start", type=float, default=1*1e-8)
-    parser.add_argument("--beta-warmup-frac", type=float, default=1.0)
+    parser.add_argument("--beta-warmup-frac", type=float, default=0.7)
     parser.add_argument(
         "--beta-warmup-schedule",
         type=str,
@@ -1173,10 +1176,46 @@ def main() -> None:
 
     parser.add_argument("--save-prefix", type=str, default="grf_crack_vae")
     parser.add_argument("--plot", action="store_true")
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help=(
+            "Timing / dry-run mode: do not write model checkpoints, loss .mat files, "
+            "recon figures, or fixed-background npz; also skip full train/val loss "
+            "evaluations used only for printing/logging."
+        ),
+    )
+    parser.add_argument(
+        "--matmul-precision",
+        type=str,
+        choices=["default", "high", "highest"],
+        default="default",
+        help=(
+            "JAX matmul/conv precision: high enables TensorFloat-32 on NVIDIA GPUs; "
+            "highest is full float32; default leaves JAX unset. "
+            "On some Blackwell setups, default is as fast or faster than high for this VAE."
+        ),
+    )
     args = parser.parse_args()
+
+    matmul_precision = str(args.matmul_precision)
+    if matmul_precision != "default":
+        jax.config.update("jax_default_matmul_precision", matmul_precision)
+    print("JAX backend:", jax.default_backend())
+    print("JAX devices:", jax.devices())
+    print(f"Matmul precision: {matmul_precision}")
+    if jax.default_backend() == "gpu":
+        print(
+            "GPU tip: try --batch-size 256–384 first; 512 may OOM on 16 GB during "
+            "conv backward. If you see large preallocate retries, set "
+            "XLA_PYTHON_CLIENT_PREALLOCATE=false (or a capped MEM_FRACTION)."
+        )
 
     dtype = jnp.float32
     dtype_np = np.float32
+    no_save = bool(args.no_save)
+    if no_save:
+        print("Saving disabled (--no-save): no VAE/loss/background files will be written.")
 
     print("Generating GRF+crack dataset...")
     print(f"Background model: {args.background_model}, kl_rank={int(args.kl_rank)}")
@@ -1190,38 +1229,41 @@ def main() -> None:
     out_prefix = Path(args.save_prefix)
     fixed_bg_path_str = ""
     if fixed_bg_np is not None:
-        bg_npz_path = out_prefix.with_name(f"{out_prefix.name}_fixed_background.npz")
-        abs_clip_np = (
-            np.float32(args.grf_abs_clip)
-            if args.grf_abs_clip is not None
-            else np.float32(np.nan)
-        )
-        offset_np = np.float32(
-            float(args.base_conductivity)
-            + (0.0 if args.grf_abs_clip is None else max(0.0, float(args.grf_abs_clip)))
-        )
-        bg_seed_saved = (
-            int(args.fixed_background_seed)
-            if args.fixed_background_seed is not None
-            else int(args.seed)
-        )
-        np.savez_compressed(
-            bg_npz_path,
-            background=fixed_bg_np.astype(np.float32),
-            p=np.int32(args.p),
-            background_model=np.asarray(str(args.background_model)),
-            kl_rank=np.int32(args.kl_rank),
-            corr_len_px=np.float32(args.corr_len_px),
-            sigma=np.float32(args.sigma),
-            grf_abs_clip=abs_clip_np,
-            base_conductivity=np.float32(args.base_conductivity),
-            conductivity_offset=offset_np,
-            crack_dataset_seed=np.int32(args.seed),
-            fixed_background_seed=np.int32(bg_seed_saved),
-            use_fixed_background=np.asarray(True),
-        )
-        fixed_bg_path_str = str(bg_npz_path.resolve())
-        print(f"Saved shared physical background: {fixed_bg_path_str}")
+        if no_save:
+            print("Skipped shared background save (--no-save).")
+        else:
+            bg_npz_path = out_prefix.with_name(f"{out_prefix.name}_fixed_background.npz")
+            abs_clip_np = (
+                np.float32(args.grf_abs_clip)
+                if args.grf_abs_clip is not None
+                else np.float32(np.nan)
+            )
+            offset_np = np.float32(
+                float(args.base_conductivity)
+                + (0.0 if args.grf_abs_clip is None else max(0.0, float(args.grf_abs_clip)))
+            )
+            bg_seed_saved = (
+                int(args.fixed_background_seed)
+                if args.fixed_background_seed is not None
+                else int(args.seed)
+            )
+            np.savez_compressed(
+                bg_npz_path,
+                background=fixed_bg_np.astype(np.float32),
+                p=np.int32(args.p),
+                background_model=np.asarray(str(args.background_model)),
+                kl_rank=np.int32(args.kl_rank),
+                corr_len_px=np.float32(args.corr_len_px),
+                sigma=np.float32(args.sigma),
+                grf_abs_clip=abs_clip_np,
+                base_conductivity=np.float32(args.base_conductivity),
+                conductivity_offset=offset_np,
+                crack_dataset_seed=np.int32(args.seed),
+                fixed_background_seed=np.int32(bg_seed_saved),
+                use_fixed_background=np.asarray(True),
+            )
+            fixed_bg_path_str = str(bg_npz_path.resolve())
+            print(f"Saved shared physical background: {fixed_bg_path_str}")
     if bool(args.plot):
         plot_dataset_preview(x_data_np=x_data_np, p=int(args.p), n_show=10)
     n_samples = x_data_np.shape[0]
@@ -1415,6 +1457,7 @@ def main() -> None:
         inv_n = 1.0 / n
         return recon_num * inv_n, mse_num * inv_n, edge_num * inv_n
 
+    # Nested JIT (filter_jit step inside filter_jit scan) — faster on this GPU in benches.
     @eqx.filter_jit
     def train_epoch(model_in, x_batches, lr_local, beta_kl_cur, key_in):
         def body(carry, xb):
@@ -1435,6 +1478,13 @@ def main() -> None:
     if n_train_eff == 0:
         raise ValueError("batch_size is larger than number of training samples.")
     num_batches = n_train_eff // batch_size
+
+    def _epoch_batches(key_in):
+        """Device shuffle; return (key_out, batches [N_b, B, D])."""
+        key_out, sub = jax.random.split(key_in)
+        perm = jax.random.permutation(sub, n_train_eff)
+        xb = x_train[:n_train_eff][perm].reshape((num_batches, batch_size, input_dim))
+        return key_out, xb
 
     train_hist, val_hist = [], []
     epoch_hist: list[int] = []
@@ -1630,11 +1680,40 @@ def main() -> None:
             )
 
     last_completed_epoch = 0
-    train_start_time = time.perf_counter()
-    last_log_time = train_start_time
+    last_log_time = time.perf_counter()
     last_log_epoch = 0
-    print("Loss .mat files written once at end of training (epochs 0, 1, 10, 20, ... logged).")
-    beta_kl_init = dtype(
+    progress_every = max(1, checkpoint_every)
+    if no_save:
+        print(
+            "--no-save: skipping disk writes and full train/val loss snapshots "
+            "(only VAE train steps run)."
+        )
+    else:
+        print("Loss .mat files written once at end of training (epochs 0, 1, 10, 20, ... logged).")
+        beta_kl_init = dtype(
+            beta_anneal(
+                1,
+                max(1, int(np.ceil(float(args.beta_warmup_frac) * epochs))),
+                float(args.beta_kl_start),
+                float(args.beta_kl),
+                schedule=str(args.beta_warmup_schedule),
+                power=float(args.beta_warmup_power),
+            )
+        )
+        lr_init = dtype(
+            learning_rate_decay(
+                1,
+                float(args.lr),
+                int(args.lr_decay_every),
+                float(args.lr_decay_rate),
+            )
+        )
+        print("Recording initialization losses at epoch 0 (before training).")
+        record_loss_snapshot(0, beta_kl_init, lr_init)
+
+    # Untimed warmup epoch: compile/autotune outside the measured training loop.
+    print("Warmup: running one untimed train_epoch (JIT/autotune)...", flush=True)
+    beta_warmup = dtype(
         beta_anneal(
             1,
             max(1, int(np.ceil(float(args.beta_warmup_frac) * epochs))),
@@ -1644,7 +1723,7 @@ def main() -> None:
             power=float(args.beta_warmup_power),
         )
     )
-    lr_init = dtype(
+    lr_warmup = dtype(
         learning_rate_decay(
             1,
             float(args.lr),
@@ -1652,10 +1731,37 @@ def main() -> None:
             float(args.lr_decay_rate),
         )
     )
-    print("Recording initialization losses at epoch 0 (before training).")
-    record_loss_snapshot(0, beta_kl_init, lr_init)
+    key_perm, x_batches_warm = _epoch_batches(key_perm)
+    model_obj, key_perm, ep_loss_warm = train_epoch(
+        model_obj, x_batches_warm, lr_warmup, beta_warmup, key_perm
+    )
+    del x_batches_warm
+    float(ep_loss_warm.block_until_ready())
+    print("Warmup complete.", flush=True)
+
+    # Training wall time: epoch loop only (excl. dataset gen, init, warmup, saves).
+    train_elapsed_s = 0.0
+    t_train0 = time.perf_counter()
+    last_log_time = t_train0
+    print(
+        f"Starting training loop: {epochs} epochs"
+        + (
+            f" (progress every {progress_every} epochs)"
+            if no_save
+            else ""
+        ),
+        flush=True,
+    )
     try:
         for ep in range(1, epochs + 1):
+            need_sync = (
+                (ep == 1 or ep % progress_every == 0 or ep == epochs)
+                if no_save
+                else (ep == 1 or ep % 10 == 0 or ep == epochs or ep % checkpoint_every == 0)
+            )
+            if no_save and need_sync:
+                print(f"  ... running epoch {ep}/{epochs}", flush=True)
+
             beta_kl_cur = dtype(
                 beta_anneal(
                     ep,
@@ -1674,36 +1780,63 @@ def main() -> None:
                     float(args.lr_decay_rate),
                 )
             )
-            key_perm, subperm = jax.random.split(key_perm)
-            perm = jax.random.permutation(subperm, n_train_eff)
-            x_train_perm = x_train[:n_train_eff][perm]
-            x_batches = x_train_perm.reshape((num_batches, batch_size, input_dim))
+            key_perm, x_batches = _epoch_batches(key_perm)
 
             model_obj, key_perm, ep_loss = train_epoch(
                 model_obj, x_batches, lr_cur, beta_kl_cur, key_perm
             )
+            # Always sync the scalar epoch loss. Skipping this lets many epochs
+            # queue on-device and can inflate memory / slow autotuned runs.
+            # Expensive full train/val evals remain gated by need_log below.
             ep_loss = float(ep_loss.block_until_ready())
             last_completed_epoch = ep
 
-            log_losses = ep == 1 or ep % 10 == 0 or ep == epochs
-            if log_losses:
-                now = time.perf_counter()
-                elapsed_since_last_log = now - last_log_time
-                epochs_since_last_log = ep - last_log_epoch
-                record_loss_snapshot(
-                    ep,
-                    beta_kl_cur,
-                    lr_cur,
-                    train_obj_loss=ep_loss,
-                    time_note=f"time_{epochs_since_last_log}ep={elapsed_since_last_log:.2f}s",
-                )
-                last_log_time = now
-                last_log_epoch = ep
-            if ep % checkpoint_every == 0:
-                save_epoch_checkpoint(ep)
-                save_reconstruction_figure(ep)
+            if no_save:
+                # Lightweight progress only (no extra forward passes).
+                if need_sync:
+                    print(
+                        f"epoch {ep:4d}/{epochs} | train_obj={ep_loss:.6e} | "
+                        f"beta={float(beta_kl_cur):.3e} | lr={float(lr_cur):.3e}",
+                        flush=True,
+                    )
+            else:
+                log_losses = ep == 1 or ep % 10 == 0 or ep == epochs
+                if log_losses:
+                    now = time.perf_counter()
+                    elapsed_since_last_log = now - last_log_time
+                    epochs_since_last_log = ep - last_log_epoch
+                    record_loss_snapshot(
+                        ep,
+                        beta_kl_cur,
+                        lr_cur,
+                        train_obj_loss=ep_loss,
+                        time_note=f"time_{epochs_since_last_log}ep={elapsed_since_last_log:.2f}s",
+                    )
+                    last_log_time = now
+                    last_log_epoch = ep
+                if ep % checkpoint_every == 0:
+                    train_elapsed_s += time.perf_counter() - t_train0
+                    save_epoch_checkpoint(ep)
+                    save_reconstruction_figure(ep)
+                    t_train0 = time.perf_counter()
+                    last_log_time = t_train0
     except KeyboardInterrupt:
-        print("Training interrupted by user. Saving latest model state...")
+        print(
+            "Training interrupted by user."
+            + ("" if no_save else " Saving latest model state...")
+        )
+    finally:
+        # Final barrier so total time includes all queued GPU work.
+        jax.block_until_ready(eqx.filter(model_obj, eqx.is_array))
+        train_elapsed_s += time.perf_counter() - t_train0
+        print(
+            f"Total training time (epochs only, excl. data gen/init/warmup/save): "
+            f"{train_elapsed_s:.3f} s ({train_elapsed_s / 60.0:.3f} min)"
+        )
+
+    if no_save:
+        print("Skipped final model/loss/recon save (--no-save).")
+        return
 
     save_model_checkpoint(
         model_path,

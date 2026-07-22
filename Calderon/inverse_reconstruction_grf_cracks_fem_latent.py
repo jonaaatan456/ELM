@@ -1,5 +1,6 @@
 from pathlib import Path
 import argparse
+import time
 from functools import partial
 
 import jax
@@ -896,14 +897,14 @@ def main():
     
 
 
-    parser.add_argument("--optimizer", type=str, choices=["gd", "newton", "lbfgs"], default="gd", help=( "gd: gradient descent with --step-rule (fixed or Armijo). "
+    parser.add_argument("--optimizer", type=str, choices=["gd", "newton", "lbfgs"], default="newton", help=( "gd: gradient descent with --step-rule (fixed or Armijo). "
             "newton: Newton–CG + Armijo (pixel box projection: f(proj(x)) + projected line search)."
             "lbfgs: jaxopt LBFGS (pixel box projection: f(proj(x)) + projected iterates)."),)
     parser.add_argument("--latent-network-path", type=str,
-    default="Network_boundary_grf_crack_latent_ep2000.npz",)
+    default="Network_boundary_grf_crack_latent_ep2000_best.npz",)
     parser.add_argument("--surrogate-type", type=str,
         choices=["nn", "fem"],
-        default="nn",)
+        default="fem",)
     parser.add_argument("--opt-space", type=str, choices=["latent", "pixel"], default="latent",)
     parser.add_argument("--z-init", type=str,
         choices=["random", "encode", "encode_true"],
@@ -914,7 +915,7 @@ def main():
     parser.add_argument(
         "--n-init-guesses",
         type=int,
-        default=5,
+        default=1,
         help=(
             "NN surrogate only: number of parallel latent initializations (max 5). "
             "Each runs the same optimization; outputs and interrupt-save use the "
@@ -1136,6 +1137,14 @@ def main():
             "Written on normal completion and on Ctrl+C. Default: <out-stem>_resume.npz."
         ),
     )
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help=(
+            "Do not write .mat / .npz / resume outputs "
+            "(useful for timing runs without overwriting existing reconstructions)."
+        ),
+    )
     args = parser.parse_args()
 
     if bool(args.preview_targets):
@@ -1146,6 +1155,9 @@ def main():
     jax.config.update("jax_enable_x64", use_double_precision)
     dtype = jnp.float64 if use_double_precision else jnp.float32
     dtype_np = np.float64 if use_double_precision else np.float32
+    no_save = bool(args.no_save)
+    if no_save:
+        print("Saving disabled (--no-save): no reconstruction files will be written.")
 
     resume_in_path = Path(args.resume_npz) if str(args.resume_npz or "").strip() else None
     matrices_path = Path(args.matrices_path)
@@ -2076,6 +2088,9 @@ def main():
 
     def _save_reconstruction_outputs(last_k: int, *, interrupted: bool = False) -> None:
         """Write .mat and .npz for iterations 0 .. last_k (inclusive)."""
+        if no_save:
+            print("Skipped reconstruction save (--no-save).")
+            return
         n_hist = int(last_k) + 1
         if n_hist < 1:
             return
@@ -2332,6 +2347,8 @@ def main():
 
         last_completed_iter_m = 0
         interrupted_run_m = False
+        recon_elapsed_s = 0.0
+        t_recon0 = time.perf_counter()
         try:
             for k in range(1, n_iter + 1):
                 g_b = grad_fn_b(x_curr_b)
@@ -2413,6 +2430,13 @@ def main():
                 f"{last_completed_iter_m}/{n_iter}.",
                 flush=True,
             )
+        finally:
+            recon_elapsed_s += time.perf_counter() - t_recon0
+            print(
+                f"Total reconstruction time (opt iterations only, excl. load/save): "
+                f"{recon_elapsed_s:.3f} s ({recon_elapsed_s / 60.0:.3f} min)",
+                flush=True,
+            )
 
         losses_at_k = loss_hist_all[:, last_completed_iter_m]
         best_r = int(np.argmin(losses_at_k))
@@ -2422,7 +2446,7 @@ def main():
             + (f" (init seed {init_seeds[best_r]})" if init_seeds else ""),
             flush=True,
         )
-        if interrupted_run_m:
+        if interrupted_run_m and not no_save:
             print(
                 "Interrupted run: saving only the best restart (others discarded).",
                 flush=True,
@@ -2447,7 +2471,7 @@ def main():
         decoded0 = pred0_b[best_r].reshape(-1)
 
         _save_reconstruction_outputs(last_completed_iter_m, interrupted=interrupted_run_m)
-        if not interrupted_run_m:
+        if (not no_save) and (not interrupted_run_m):
             multi_summary_path = out_path.with_name(f"{out_path.stem}_multi_summary.npz")
             try:
                 np.savez_compressed(
@@ -2471,6 +2495,8 @@ def main():
 
     last_completed_iter = 0
     interrupted_run = False
+    recon_elapsed_s = 0.0
+    t_recon0 = time.perf_counter()
     try:
         for k in range(1, n_iter + 1):
             if optimizer == "gd":
@@ -2679,9 +2705,15 @@ def main():
         interrupted_run = True
         print(
             f"\nOptimization interrupted by user after iter {last_completed_iter}/{n_iter}. "
-            "Saving partial histories..."
+            + ("Skipping save (--no-save)." if no_save else "Saving partial histories...")
         )
     finally:
+        recon_elapsed_s += time.perf_counter() - t_recon0
+        print(
+            f"Total reconstruction time (opt iterations only, excl. load/save): "
+            f"{recon_elapsed_s:.3f} s ({recon_elapsed_s / 60.0:.3f} min)",
+            flush=True,
+        )
         _save_reconstruction_outputs(last_completed_iter, interrupted=interrupted_run)
 
     if do_plot and plot_state is not None:

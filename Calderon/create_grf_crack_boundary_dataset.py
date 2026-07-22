@@ -359,7 +359,7 @@ def main() -> None:
         action="store_true",
         help="Skip z_latent in the dataset; train script can encode from 'a' later.",
     )
-    parser.add_argument(
+    parser.add_argument( ### Need to use this flag!!!
         "--fem-on-decoded",
         action="store_true",
         help=(
@@ -425,8 +425,17 @@ def main() -> None:
         action="store_true",
         help="Disable per-chunk FEM / encode progress prints.",
     )
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help=(
+            "Do not write the output .npz (useful for timing runs without "
+            "overwriting an existing dataset)."
+        ),
+    )
     args = parser.parse_args()
     show_progress = not bool(args.no_progress)
+    no_save = bool(args.no_save)
     preview_n = max(0, int(args.preview))
     fem_on_decoded = bool(args.fem_on_decoded)
     fem_on_raw = bool(args.fem_on_raw)
@@ -450,6 +459,8 @@ def main() -> None:
     print(
         f"Double precision: {'ON (float64)' if use_double_precision else 'OFF (float32)'}"
     )
+    if no_save:
+        print("Saving disabled (--no-save): no dataset file will be written.")
 
     vae_path = Path(args.vae_model_path)
     if not vae_path.is_file():
@@ -522,6 +533,11 @@ def main() -> None:
             flush=True,
         )
 
+    # Generation clock: GRF build + encode/decode/post-scale + FEM.
+    # Excludes VAE/background/matrix loads, preview plotting, and npz save.
+    gen_elapsed_s = 0.0
+    t_gen_clock = time.perf_counter()
+
     batch_min = float(data_min)
     batch_max = float(data_max)
     a_grf: np.ndarray | None = None
@@ -559,6 +575,12 @@ def main() -> None:
 
     if preview_n > 0:
         assert a_phys is not None
+        gen_elapsed_s += time.perf_counter() - t_gen_clock
+        print(
+            f"Total generation time (preview fields only, excl. load/plot/save): "
+            f"{gen_elapsed_s:.3f} s ({gen_elapsed_s / 60.0:.3f} min)",
+            flush=True,
+        )
         print(f"Preview mode: plotting {min(preview_n, j_count)} sample(s) (no FEM).")
         plot_grf_crack_samples_preview(
             a_phys,
@@ -698,6 +720,9 @@ def main() -> None:
                 progress=show_progress,
             )
 
+    # Pause generation clock while loading FEM matrices from disk.
+    gen_elapsed_s += time.perf_counter() - t_gen_clock
+
     matrices_path = Path(args.matrices_path)
     if not matrices_path.is_file():
         raise FileNotFoundError(
@@ -733,6 +758,7 @@ def main() -> None:
     boundary_nodes_jax = jnp.asarray(boundary_nodes)
     nbnd = int(boundary_nodes.shape[0])
 
+    t_gen_clock = time.perf_counter()
     print(
         f"{_stage_label()} FEM on {fem_source} conductivity: J={j_count}, L={l_count}, "
         f"Nbnd={nbnd}, chunk={int(args.fem_chunk_size)}",
@@ -777,7 +803,8 @@ def main() -> None:
             progress=show_progress,
         )
         print(
-            f"  Done: {j_count}/{j_count} latent vectors in {time.perf_counter() - t_enc:.1f}s.",
+            f"  Done: {j_count}/{j_count} latent vectors in "
+            f"{time.perf_counter() - t_enc:.1f}s.",
             flush=True,
         )
 
@@ -789,6 +816,36 @@ def main() -> None:
             f"Training pairs (z_j, U_j): {j_count}/{j_count} — U from {u_desc}.",
             flush=True,
         )
+
+    gen_elapsed_s += time.perf_counter() - t_gen_clock
+    print(
+        f"Total generation time (build/encode/decode/FEM, excl. load/save): "
+        f"{gen_elapsed_s:.3f} s ({gen_elapsed_s / 60.0:.3f} min)",
+        flush=True,
+    )
+
+    if no_save:
+        print("Skipped dataset save (--no-save).", flush=True)
+        print(
+            f"Dataset summary: {j_count} samples | FEM on {fem_source}"
+            + (f" | z_latent computed" if encode_z else " | no z_latent"),
+            flush=True,
+        )
+        print(f"  U_cells {u_cells_np.shape} (L, J, Nbnd)")
+        if a_phys is not None:
+            print(f"  a {np.asarray(a_phys).shape} (generated physical)")
+        if a_decoded_np is not None:
+            print(f"  a_decoded {a_decoded_np.shape} (decode(z))")
+        print(f"  a_fem {np.asarray(a_for_fem).shape} (passed to FEM)")
+        if z_latent_np is not None:
+            print(f"  z_latent {z_latent_np.shape}")
+        if sample_source_np is not None:
+            n_p = int(np.sum(sample_source_np == 1))
+            print(
+                f"  sample_source {sample_source_np.shape} "
+                f"(0=GRF+crack, 1=latent prior); prior count={n_p}"
+            )
+        return
 
     out_path = Path(args.out)
     payload: dict = {

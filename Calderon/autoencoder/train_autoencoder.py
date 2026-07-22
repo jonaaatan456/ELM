@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import equinox as eqx
 from scipy.io import savemat
-from autoencoder.autoencoder_shared import (
+from autoencoder_shared import (
     DiskAEModel,
     apply_hidden_activation,
     save_eqx_checkpoint,
